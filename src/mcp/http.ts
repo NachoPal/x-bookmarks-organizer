@@ -38,8 +38,9 @@ function endpointUrl(app: FastifyInstance, req: FastifyRequest): string {
 }
 
 /**
- * Serve the MCP endpoint at {@link MCP_PATH} (reads, plus `show_in_app`, which
- * only creates a result list - `opts.onListCreated` hears about it), plus the Settings
+ * Serve the MCP endpoint at {@link MCP_PATH} (reads, plus the list writes
+ * `show_in_app` / `update_list` / `delete_list`, which only touch result lists -
+ * `opts.onListCreated` / `onListUpdated` / `onListDeleted` hear about them), plus the Settings
  * panel's routes that switch it on and issue its token.
  *
  * Order of refusals on `/mcp`, each before any tool code runs: the viewer's

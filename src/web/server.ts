@@ -2,6 +2,7 @@ import path from 'node:path';
 import Fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import type {
+  AssistantList,
   BookmarkFilter,
   BookmarkSearchSortOrder,
   BookmarkSortDirection,
@@ -2031,17 +2032,24 @@ export function buildServer(db: Database, opts: ServerOptions = {}): FastifyInst
       toViewerBookmarks(db, bookmarks, db.getCategoryIdsForBookmarks(bookmarks.map((b) => b.id)), rubricVersion),
   });
 
-  // The MCP endpoint for AI assistants (reads, plus `show_in_app`), and its Settings routes.
-  installMcpEndpoint(app, db, {
-    onListCreated: (list) => assistantListEvents.publish({ type: 'created', list }),
-  });
+  // What the list-writing MCP tools announce to every open tab. A deleted
+  // list is the Lists page bin's own `changed`: the index re-read drops it and
+  // leaves its view if it was open.
+  const listAnnouncements = {
+    onListCreated: (list: AssistantList) => assistantListEvents.publish({ type: 'created', list }),
+    onListUpdated: (list: AssistantList) => assistantListEvents.publish({ type: 'updated', list }),
+    onListDeleted: () => assistantListEvents.publish({ type: 'changed' }),
+  };
+
+  // The MCP endpoint for AI assistants (reads, plus the list writes), and its Settings routes.
+  installMcpEndpoint(app, db, listAnnouncements);
 
   // "Ask Claude": the same MCP tools, served to Claude Code in-process, and
-  // the same list announcement - whether or not `/mcp` itself is switched on.
+  // the same list announcements - whether or not `/mcp` itself is switched on.
   installChatRoutes(app, db, {
     chat: opts.chat,
     status: claudeCliStatus,
-    onListCreated: (list) => assistantListEvents.publish({ type: 'created', list }),
+    lists: listAnnouncements,
   });
 
   return app;

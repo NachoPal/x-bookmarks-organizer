@@ -391,13 +391,15 @@ posts from @simonw and show them in the app" - with links to the posts it used.
   when you have one; a CLI you logged into interactively needs none.
 - **It uses the same tools as the MCP endpoint** below - search (with the search bar's
   `from:`/`category:`/`list:`/`since:`/`until:` syntax), reading a post, the category tree, the
-  stats, your lists, and `show_in_app`. They are served to Claude inside the app, so the chat works
-  whether or not you switched the MCP endpoint on, and needs no token. Each call shows as a chip
-  under the reply ("Searched bookmarks for "evals"", "Showing 12 posts in the app"); a
-  `show_in_app` list arrives like any assistant's (the toast, the **Lists** page), and its chip has
-  **Open list**.
+  stats, your lists, and the list writes `show_in_app`, `update_list` and `delete_list`. They are
+  served to Claude inside the app, so the chat works whether or not you switched the MCP endpoint
+  on, and needs no token. Each call shows as a chip under the reply ("Searched bookmarks for
+  "evals"", "Showing 12 posts in the app", "Updated a list: added 2 posts"); a list it sends or
+  changes shows up live like any assistant's (the toast, the **Lists** page), and a `show_in_app`
+  or `update_list` chip has **Open list**.
 - **Nothing else.** No web, file or shell tool, none of your own Claude Code settings, skills,
-  `CLAUDE.md` or MCP servers, and the only thing it can change is creating a list.
+  `CLAUDE.md` or MCP servers, and the only things it can change are your lists - create one, change
+  one, or delete one when you ask. Never a post or a category.
 - **Pick the model and effort** under the message box (Sonnet 5.5 at medium effort by default; the
   choice is remembered). Conversations are saved in the app's database, so they survive a reload:
   the list icon at the top left of the chat shows them, the pencil starts a new one, and each can be
@@ -450,8 +452,9 @@ default**. To turn it on:
    Keep the token in a user-level config: a project-scoped file (Claude Code's `--scope project`,
    a repository's `.mcp.json`) is usually committed.
 
-The tools are **read-only**, with exactly one write, `show_in_app`, which only creates a result list
-to look at - nothing an assistant does can file, move, re-categorize or delete anything:
+The tools are **read-only**, except three that write only the result lists (`show_in_app` creates
+one, `update_list` changes one, `delete_list` deletes one) - nothing an assistant does can file,
+move, re-categorize or delete a post:
 
 | Tool | What it answers |
 | --- | --- |
@@ -462,11 +465,16 @@ to look at - nothing an assistant does can file, move, re-categorize or delete a
 | `library_stats` | Counts and when the library last synced. |
 | `list_lists` | Every list in the app (the ones `show_in_app` makes): id, title, note, post count and created date - no posts. |
 | `get_list` | One list by id with all its posts in list order: author, handle, full text, URL, posted and saved dates. |
-| `show_in_app` | The one write: opens posts in the app as a named list. Takes `postIds` (ids or post URLs, up to 100), a `title` (up to 80 characters) and an optional `note` (up to 500). Posts not in the library are reported and left out; a call where none is found creates nothing. |
+| `show_in_app` | Write: opens posts in the app as a new named list. Takes `postIds` (ids or post URLs, up to 100), a `title` (up to 80 characters) and an optional `note` (up to 500). Posts not in the library are reported and left out; a call where none is found creates nothing. |
+| `update_list` | Write: changes an existing list by `listId` - any of a new `title`, a new `note` (`null` or `""` clears it), `addPostIds` (appended in the order given; ones already in it are skipped) and `removePostIds`, in one call. Same title/note limits and post resolution as `show_in_app`; the result must still hold 1 to 100 posts, so emptying a list is refused (delete it instead). The list keeps its place, its date and whether you have opened it. |
+| `delete_list` | Write, destructive: deletes one list by `listId` - never its posts - and answers its title and post count. Described to the model as "only when the owner asks". |
 
 **Lists from your assistant.** A `show_in_app` list appears in the running app at once: a toast
 ("Your assistant sent 12 posts: Eval harnesses") with **Open**, and a row at the top of the
-sidebar's **Lists** page. Your current view is never switched for you. The page has the same
+sidebar's **Lists** page. Your current view is never switched for you. An `update_list` change shows
+up live too: an open list re-reads in place, and one you are not looking at gets its new title and
+counts plus a "Your assistant updated a list" toast with **Open** (it does not come back as "New").
+A `delete_list` removes the row, and leaves the list's view if it was open. The page has the same
 **Filter…** box as Categories (it matches a list's title or the assistant's note), and each row a
 drag handle: drag it, or press Up/Down on it, to put your lists in your own order - kept on the
 server, so every tab and reload agrees (the handles rest while a filter narrows the page).

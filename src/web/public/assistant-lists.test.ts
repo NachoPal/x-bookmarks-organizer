@@ -56,6 +56,8 @@ describe("XBOAssistantLists", () => {
   it("words the toast and the row, whose name says what its count badges show", () => {
     const eval12 = list(7, ago(5 * 60_000), 12, "Eval harnesses");
     expect(lists.arrivalMessage(eval12)).toBe("Your assistant sent 12 posts: Eval harnesses");
+    expect(lists.updateMessage(eval12)).toBe("Your assistant updated a list (12 posts): Eval harnesses");
+    expect(lists.updateMessage({ ...eval12, count: 1 })).toBe("Your assistant updated a list (1 post): Eval harnesses");
     expect(lists.itemLabel(eval12, true)).toBe("Eval harnesses, 12 posts, new");
     expect(lists.itemLabel({ ...eval12, unread: 4 }, false)).toBe("Eval harnesses, 12 posts, 4 unread");
     expect(lists.unreadCount({ ...eval12, unread: 4 })).toBe(4);

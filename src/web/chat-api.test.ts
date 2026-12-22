@@ -141,6 +141,8 @@ describe('"Ask Claude" chat routes', () => {
     expect(system).toContain('from:@user');
     expect(system).toContain('category:Name');
     expect(system).toContain('show_in_app');
+    expect(system).toContain('update_list');
+    expect(system).toContain('delete_list');
     expect(system).toContain('2 bookmarks');
     expect(db.getChatMessages(conversationId)).toHaveLength(4);
   });
@@ -161,6 +163,28 @@ describe('"Ask Claude" chat routes', () => {
     });
     // The external endpoint was never switched on.
     expect((await app.inject({ method: 'POST', url: '/mcp', payload: {} })).statusCode).toBe(404);
+  });
+
+  it('update_list and delete_list in a reply change the lists the Lists page reads, and the chips are saved with the reply', async () => {
+    const keep = db.createAssistantList({ title: 'Keep', note: null, bookmarkIds: [db.getBookmarkByPostId('1')!.id] });
+    const drop = db.createAssistantList({ title: 'Drop', note: null, bookmarkIds: [db.getBookmarkByPostId('2')!.id] });
+    const run = scriptedQuery(() => [
+      { tool: 'update_list', input: { listId: keep.id, title: 'Kept', addPostIds: ['2'] } },
+      { tool: 'delete_list', input: { listId: drop.id } },
+      { text: 'Done.' },
+    ]);
+    await serve(run);
+    const stream = events((await app.inject({ method: 'POST', url: '/api/chat/messages', payload: send({ text: 'Tidy my lists' }) })).body);
+    const lists = (await app.inject({ method: 'GET', url: '/api/assistant-lists' })).json() as { lists: { id: number; title: string; count: number }[] };
+    expect(lists.lists).toEqual([expect.objectContaining({ id: keep.id, title: 'Kept', count: 2 })]);
+    const updateChip = { tool: 'update_list', label: 'Updated a list: renamed it "Kept", added 1 post', status: 'done', listId: keep.id };
+    const deleteChip = { tool: 'delete_list', label: 'Deleted a list', status: 'done' };
+    expect(stream).toContainEqual({ type: 'tool', tool: updateChip });
+    expect(stream).toContainEqual({ type: 'tool', tool: deleteChip });
+    const id = (stream.at(-1) as Extract<ChatStreamEvent, { type: 'done' }>).conversation.id;
+    expect(db.getChatMessages(id).at(-1)!.tools).toEqual([updateChip, deleteChip]);
+    // Both posts are still in the library.
+    expect(db.getBookmarkByPostId('2')).toBeDefined();
   });
 
   it('reports a failed reply as an error event and saves nothing', async () => {

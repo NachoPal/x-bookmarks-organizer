@@ -11312,6 +11312,31 @@
     });
   }
 
+  /**
+   * A list an assistant just changed (MCP `update_list`): its row takes the
+   * new title and counts, and an open list is re-read in place. One that is
+   * not on screen gets a toast to open it. The viewed state is the server's,
+   * so an update never brings back the "new" mark.
+   */
+  function receiveAssistantListUpdate(list) {
+    if (!list || !Number.isInteger(list.id) || typeof list.title !== "string") return;
+    if (!assistantLists.some((l) => l.id === list.id)) {
+      void loadAssistantLists();
+      return;
+    }
+    assistantLists = assistantApi().upsert(assistantLists, list);
+    renderAssistantLists();
+    if (activeList && activeList.id === list.id) {
+      void refreshOpenList();
+      return;
+    }
+    if (pendingListDeletes.has(list.id)) return;
+    showToast(assistantApi().updateMessage(list), {
+      duration: assistantApi().ARRIVAL_TOAST_MS,
+      actions: [{ label: "Open", onClick: () => openListFromToast(list.id) }],
+    });
+  }
+
   /** The arrival toast's Open: the sidebar goes to Lists (where the list now is), and the list opens. */
   function openListFromToast(id) {
     showSidebarPage("lists", { animate: !isCollapsed() && sidebarPage !== "lists" && "forward" });
@@ -11343,6 +11368,17 @@
       }
       receiveAssistantList(list);
     });
+    source.addEventListener("updated", (e) => {
+      let list;
+      try {
+        list = JSON.parse(e.data);
+      } catch (_) {
+        return;
+      }
+      receiveAssistantListUpdate(list);
+    });
+    // A list deleted anywhere (the bin in another tab, or an assistant's
+    // `delete_list`): the re-read drops it, and leaves its view if it was open.
     source.addEventListener("changed", () => void loadAssistantLists());
   }
 

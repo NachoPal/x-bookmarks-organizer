@@ -1652,12 +1652,14 @@ after sending the 401 (phase 1 shipped that; harmless for reads, a real bypass f
   snippets NEVER carry the token - always `<YOUR_TOKEN>`. Regenerate revokes; off/on keeps
   the token. Settings UI: the "AI assistants (MCP)" group in the gear panel, words and snippets in the
   pure `mcp-settings.js` (`XBOMcpSettings`), snippet URL from the port the server actually bound.
-- **Read-only contract with exactly ONE write** (`tools.ts`): every tool is a `(db, args)` read
-  returning compact JSON with bounded pages and `truncated` flags (`get_list` returns a whole list
-  - at most `SHOW_MAX_POSTS` - with full post text, in the order the posts were put in it:
-  `getAssistantListBookmarks`'s `sort: 'list'`), except `show_in_app`, whose only
-  write is creating an assistant result list (`assistant_lists` + `assistant_list_items`, see
-  below) - never a filing, move, re-categorize or delete. No other tool may write, and none may read
+- **Read-only contract; the only writes are the three LIST tools** (`tools.ts`): every tool is a
+  `(db, args)` read returning compact JSON with bounded pages and `truncated` flags (`get_list`
+  returns a whole list - at most `SHOW_MAX_POSTS` - with full post text, in the order the posts were
+  put in it: `getAssistantListBookmarks`'s `sort: 'list'`), except `show_in_app` (creates an
+  assistant result list, `assistant_lists` + `assistant_list_items`, see below), `update_list`
+  (rename / note / append / remove, sharing `show_in_app`'s validation helpers; refuses to empty a
+  list) and `delete_list` (the Lists bin's `deleteAssistantList`, `destructiveHint: true`) - never a
+  filing, move, re-categorize or post delete. No other tool may write, and none may read
   `run_state` beyond `getLastSyncedAt` - settings, the X refresh token, keys and the MCP token must
   stay unreachable (`mcp.test.ts` asserts it and snapshots the DB around every read tool).
   Descriptions mark post/article/summary text as untrusted. Any further write tool is a deliberate,
@@ -1668,7 +1670,10 @@ after sending the 401 (phase 1 shipped that; harmless for reads, a real bypass f
   deleted post leaves every list; `resetLibrary` clears the lists. Viewer side:
   `src/web/assistant-lists.ts` (routes + an in-process `AssistantListEvents` fan-out to a
   same-origin SSE stream, `GET /api/assistant-lists/events`, which `createMcpServer`'s
-  `onListCreated` publishes to); the client re-reads the index on every stream (re)connect. In
+  `onListCreated` / `onListUpdated` / `onListDeleted` publish to as `created` / `updated` /
+  `changed` - wired ONCE as `listAnnouncements` in `server.ts` for both `/mcp` and the chat); the
+  client re-reads the index on every stream (re)connect, and an `updated` re-reads an open list in
+  place (`receiveAssistantListUpdate`; an update never resets `viewed_at`). In
   `app.js` an open list is `activeList` with `selectedCategoryId = null`: no tabs/sort/paging, the
   card handlers read `activeList` so nothing drops out, `categoryCounts` is a throwaway object, and
   every flow that resets the pool (sync, rank, category delete) calls `refreshOpenList`. A new such
@@ -1714,8 +1719,9 @@ Anthropic's own binary, the same class of route as `claude-cli`. `src/chat/claud
   `instance.connect`; the cast is a CJS/ESM typing twin). Never re-declare tools with the SDK's
   `tool()`; a new MCP tool reaches the chat by being added to `MCP_TOOL_NAMES` (`mcp.test.ts`
   asserts that list equals the registered set). Works with `/mcp` switched off, no token;
-  `show_in_app` publishes through the same `assistantListEvents`, so the existing toast/Lists flow
-  handles it. Status (`GET /api/chat`) and the send gate reuse `claudeCliStatus` (the `claude-cli`
+  the list writes publish through the same `assistantListEvents`, so the existing toast/Lists flow
+  handles them; a chip offers "Open list" when `XBOChatView.opensList` says so (`show_in_app` /
+  `update_list` answers carry `listId`). Status (`GET /api/chat`) and the send gate reuse `claudeCliStatus` (the `claude-cli`
   probe). Routes: `src/web/chat-routes.ts`; a reply is POST + SSE-framed stream, Stop is
   `POST /api/chat/replies/:requestId/stop`, a closed request aborts Claude Code, and an exchange is
   stored only once written (a stopped one is kept, marked `stopped`). Chats are not library state: a

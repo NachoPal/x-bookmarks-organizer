@@ -127,8 +127,11 @@ describe('chat: Claude Code on the subscription', () => {
       expect(options.systemPrompt).toBe('system');
     });
 
-    it('allows exactly the eight MCP tools - one of them, show_in_app, the only write', () => {
-      expect(CHAT_ALLOWED_TOOLS).toHaveLength(8);
+    it('allows exactly the ten MCP tools - the three list writes among them', () => {
+      expect(CHAT_ALLOWED_TOOLS).toHaveLength(10);
+      for (const write of ['show_in_app', 'update_list', 'delete_list']) {
+        expect(CHAT_ALLOWED_TOOLS).toContain(`mcp__xbookmarks__${write}`);
+      }
       expect(CHAT_ALLOWED_TOOLS.some((t) => !t.startsWith('mcp__xbookmarks__'))).toBe(false);
     });
   });
@@ -166,6 +169,45 @@ describe('chat: Claude Code on the subscription', () => {
       expect(req.tools).toEqual([
         { tool: 'show_in_app', label: 'Showing 2 posts in the app as "Eval harnesses"', status: 'done', listId: lists[0]!.id },
       ]);
+    });
+
+    it('update_list changes a real list, announced through onListUpdated, and its chip can open it', async () => {
+      const list = db.createAssistantList({
+        title: 'Evals',
+        note: null,
+        bookmarkIds: [db.getBookmarkByPostId('1')!.id],
+      });
+      const updated: string[] = [];
+      const run = scriptedQuery(() => [
+        { tool: 'update_list', input: { listId: list.id, title: 'Eval harnesses', addPostIds: ['3'], note: null } },
+        { text: 'Renamed it and added one.' },
+      ]);
+      const req = request({ mcpServer: createMcpServer(db, '0.0.0', { onListUpdated: (l) => updated.push(l.title) }) });
+      await streamReply(run, req);
+      expect(db.getAssistantList(list.id)).toMatchObject({ title: 'Eval harnesses', count: 2 });
+      expect(updated).toEqual(['Eval harnesses']);
+      expect(req.steps).toContain('Updating a list…');
+      expect(req.tools).toEqual([
+        {
+          tool: 'update_list',
+          label: 'Updated a list: renamed it "Eval harnesses", cleared its note, added 1 post',
+          status: 'done',
+          listId: list.id,
+        },
+      ]);
+    });
+
+    it('delete_list deletes a real list, announced through onListDeleted, and its chip opens nothing', async () => {
+      const list = db.createAssistantList({ title: 'Old', note: null, bookmarkIds: [db.getBookmarkByPostId('1')!.id] });
+      const deleted: number[] = [];
+      const run = scriptedQuery(() => [{ tool: 'delete_list', input: { listId: list.id } }, { text: 'Deleted it.' }]);
+      const req = request({ mcpServer: createMcpServer(db, '0.0.0', { onListDeleted: (l) => deleted.push(l.id) }) });
+      await streamReply(run, req);
+      expect(db.getAssistantList(list.id)).toBeUndefined();
+      expect(db.getBookmarkByPostId('1')).toBeDefined();
+      expect(deleted).toEqual([list.id]);
+      expect(req.steps).toContain('Deleting a list…');
+      expect(req.tools).toEqual([{ tool: 'delete_list', label: 'Deleted a list', status: 'done' }]);
     });
 
     it('marks a tool call that answered with an error as failed', async () => {

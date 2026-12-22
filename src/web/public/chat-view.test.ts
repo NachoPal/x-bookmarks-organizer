@@ -47,12 +47,26 @@ describe("parseEventStream", () => {
 });
 
 describe("chips", () => {
-  it("gives the one write its own icon, and says when a call failed in words", () => {
+  it("gives each list write its own icon, and says when a call failed in words", () => {
     expect(view.chipKind("show_in_app")).toBe("show");
+    expect(view.chipKind("update_list")).toBe("update");
+    expect(view.chipKind("delete_list")).toBe("delete");
     expect(view.chipKind("search_bookmarks")).toBe("search");
     expect(view.chipKind("get_bookmark")).toBe("read");
     expect(view.chipText({ label: "Read a post", status: "failed" })).toBe("Read a post (failed)");
     expect(view.chipText({ label: "Read a post", status: "done" })).toBe("Read a post");
+  });
+});
+
+describe("opensList", () => {
+  it("offers Open list only for a list write that succeeded and named its list, never for a deleted one", () => {
+    expect(view.opensList({ tool: "show_in_app", status: "done", listId: 3 })).toBe(true);
+    expect(view.opensList({ tool: "update_list", status: "done", listId: 3 })).toBe(true);
+    expect(view.opensList({ tool: "update_list", status: "failed", listId: 3 })).toBe(false);
+    expect(view.opensList({ tool: "update_list", status: "done" })).toBe(false);
+    expect(view.opensList({ tool: "delete_list", status: "done", listId: 3 })).toBe(false);
+    expect(view.opensList({ tool: "get_list", status: "done", listId: 3 })).toBe(false);
+    expect(view.opensList(null)).toBe(false);
   });
 });
 

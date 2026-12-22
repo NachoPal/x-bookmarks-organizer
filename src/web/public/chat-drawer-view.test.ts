@@ -163,6 +163,25 @@ describe("Ask Claude drawer", () => {
     expect(opened).toEqual({ id: 9 });
   });
 
+  it("lets an update_list chip open its list, and gives a delete_list chip no Open", async () => {
+    const update = { tool: "update_list", label: 'Updated a list: renamed it "Evals"', status: "done", listId: 5 };
+    const remove = { tool: "delete_list", label: "Deleted a list", status: "done" };
+    const ctx = await boot({
+      stream: [{ type: "tool", tool: update }, { type: "tool", tool: remove }, { type: "text", text: "Done." }, done("tidy", "Done.", [update, remove])],
+    });
+    await openDrawer(ctx);
+    await type(ctx, "tidy");
+    ctx.$<HTMLButtonElement>("#chat-send").click();
+    await settle();
+    const chips = Array.from(ctx.doc.querySelectorAll(".chat-chip")) as HTMLElement[];
+    expect(chips.map((c) => c.dataset.kind)).toEqual(["update", "delete"]);
+    expect(chips.map((c) => !!c.querySelector(".chat-chip-open"))).toEqual([true, false]);
+    let opened: unknown = null;
+    ctx.doc.addEventListener("xbo:open-list", (e) => (opened = (e as CustomEvent).detail));
+    chips[0]!.querySelector<HTMLButtonElement>(".chat-chip-open")!.click();
+    expect(opened).toEqual({ id: 5 });
+  });
+
   it("gives the message back when the send is refused, with the server's reason", async () => {
     const ctx = await boot({ stream: { status: 503, error: "The `claude` CLI was not found." } });
     await openDrawer(ctx);
