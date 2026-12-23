@@ -48,11 +48,23 @@
     return { events, rest: rest === undefined ? "" : rest };
   }
 
-  /** What kind of icon a tool chip wears: a search, a read, or the one write. */
+  /** What kind of icon a tool chip wears: a search, a read, or one of the list writes. */
   function chipKind(tool) {
     if (tool === "show_in_app") return "show";
+    if (tool === "update_list") return "update";
+    if (tool === "delete_list") return "delete";
     if (tool === "search_bookmarks") return "search";
     return "read";
+  }
+
+  /** Whether a chip offers "Open list": a list write that succeeded and named the list it wrote (never a deleted one). */
+  function opensList(activity) {
+    return (
+      !!activity &&
+      (activity.tool === "show_in_app" || activity.tool === "update_list") &&
+      activity.status !== "failed" &&
+      Number.isInteger(activity.listId)
+    );
   }
 
   /** A chip's full accessible text: its label, and that it failed when it did. */
@@ -137,6 +149,7 @@
     CONVERSATION_KEY,
     parseEventStream,
     chipKind,
+    opensList,
     chipText,
     effortLabel,
     canSend,

@@ -2197,6 +2197,60 @@ export class Database {
     return this.getAssistantList(id)!;
   }
 
+  /**
+   * Change an existing list in one transaction: a new `title`, a new `note`
+   * (`null` clears it), `removeBookmarkIds` taken out and `addBookmarkIds`
+   * appended AFTER every post already in it, in the order given (callers
+   * dedupe and validate them; one already in the list is left where it is).
+   * The list keeps its id, created time, viewed state and place on the Lists
+   * page. `undefined` for an unknown id.
+   */
+  updateAssistantList(
+    id: number,
+    change: {
+      title?: string;
+      note?: string | null;
+      addBookmarkIds?: number[];
+      removeBookmarkIds?: number[];
+    },
+  ): AssistantList | undefined {
+    const found = this.db.transaction(() => {
+      if (!this.db.prepare('SELECT 1 FROM assistant_lists WHERE id = ?').get(id)) return false;
+      if (change.title !== undefined) {
+        this.db.prepare('UPDATE assistant_lists SET title = ? WHERE id = ?').run(change.title, id);
+      }
+      if (change.note !== undefined) {
+        this.db.prepare('UPDATE assistant_lists SET note = ? WHERE id = ?').run(change.note, id);
+      }
+      const remove = this.db.prepare('DELETE FROM assistant_list_items WHERE list_id = ? AND bookmark_id = ?');
+      for (const bookmarkId of change.removeBookmarkIds ?? []) remove.run(id, bookmarkId);
+      const adds = change.addBookmarkIds ?? [];
+      if (adds.length > 0) {
+        const { last } = this.db
+          .prepare('SELECT MAX(position) AS last FROM assistant_list_items WHERE list_id = ?')
+          .get(id) as { last: number | null };
+        const insert = this.db.prepare(
+          'INSERT OR IGNORE INTO assistant_list_items (list_id, bookmark_id, position) VALUES (?, ?, ?)',
+        );
+        let position = (last ?? -1) + 1;
+        for (const bookmarkId of adds) {
+          if (insert.run(id, bookmarkId, position).changes > 0) position += 1;
+        }
+      }
+      return true;
+    })();
+    return found ? this.getAssistantList(id) : undefined;
+  }
+
+  /** The bookmark ids in a list, in list order. */
+  getAssistantListBookmarkIds(id: number): number[] {
+    return (
+      this.db
+        .prepare('SELECT bookmark_id FROM assistant_list_items WHERE list_id = ? ORDER BY position ASC, bookmark_id ASC')
+        .all(id) as { bookmark_id: number }[]
+    ).map((r) => r.bookmark_id);
+  }
+
   /** Every list in the Lists page's order, each with how many of its posts still exist. */
   getAssistantLists(): AssistantList[] {
     const rows = this.db.prepare(`${ASSISTANT_LIST_SELECT} ${ASSISTANT_LIST_ORDER}`).all() as AssistantListRow[];

@@ -6,15 +6,24 @@ import type { StoredBookmark } from '../types';
 /**
  * Assistant result lists in the viewer: the routes the sidebar's "Lists" page
  * reads, marks viewed, reorders and deletes through, and the live stream that puts a
- * list an assistant just sent (MCP `show_in_app`, `src/mcp/tools.ts`) in front
- * of the owner without a reload.
+ * list an assistant just sent, changed or deleted (MCP `show_in_app` /
+ * `update_list` / `delete_list`, `src/mcp/tools.ts`) in front of the owner
+ * without a reload.
  *
  * A list is a VIEW. Nothing here files, moves or deletes a post: deleting a
  * list removes the list and nothing else.
  */
 
-/** What the live stream announces. `changed` = a list was deleted, viewed or moved, or its counts moved; re-read the index. */
-export type AssistantListEvent = { type: 'created'; list: AssistantList } | { type: 'changed' };
+/**
+ * What the live stream announces. `created` = a new list (MCP `show_in_app`);
+ * `updated` = an assistant changed a list's title, note or posts (MCP
+ * `update_list`) - re-read the index, and the list itself if it is open;
+ * `changed` = a list was deleted, viewed or moved, or its counts moved; re-read the index.
+ */
+export type AssistantListEvent =
+  | { type: 'created'; list: AssistantList }
+  | { type: 'updated'; list: AssistantList }
+  | { type: 'changed' };
 
 /**
  * The in-process fan-out from the MCP endpoint (and the delete routes) to
@@ -170,7 +179,7 @@ export function installAssistantListRoutes(
     });
     res.write('retry: 3000\n\n');
     const unsubscribe = events.subscribe((event) => {
-      res.write(`event: ${event.type}\ndata: ${JSON.stringify(event.type === 'created' ? event.list : {})}\n\n`);
+      res.write(`event: ${event.type}\ndata: ${JSON.stringify(event.type === 'changed' ? {} : event.list)}\n\n`);
     });
     const heartbeat = setInterval(() => res.write(': ping\n\n'), HEARTBEAT_MS);
     heartbeat.unref();

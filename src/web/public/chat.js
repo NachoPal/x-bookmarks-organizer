@@ -98,6 +98,8 @@
     search: ["M12.5 12.5L17 17", "M8.5 3a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11z"],
     read: ["M5 3h7l3 3v11H5z", "M8 10h5M8 13h5"],
     show: ["M4 5h12M4 10h12M4 15h6", "M13 13l3 2-3 2"],
+    update: ["M4 5h8M4 10h6M4 15h4", "M10 17l1-3 5-5 2 2-5 5z"],
+    delete: ["M4 6h12", "M8 6V4h4v2", "M6 6l1 11h6l1-11"],
     failed: ["M10 3l8 14H2z", "M10 8v4", "M10 14.5v.01"],
   };
 
@@ -322,7 +324,7 @@
       const chip = el("li", "chat-chip");
       chip.dataset.kind = kind;
       chip.append(svgIcon(CHIP_ICONS[kind]), el("span", "chat-chip-label", view.chipText(activity)));
-      if (activity.tool === "show_in_app" && Number.isInteger(activity.listId)) {
+      if (view.opensList(activity)) {
         const open = el("button", "chat-chip-open", "Open list");
         open.type = "button";
         open.addEventListener("click", () => {

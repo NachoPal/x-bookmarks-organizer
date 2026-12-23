@@ -1,10 +1,10 @@
 import type { FastifyInstance } from 'fastify';
-import type { AssistantList, ChatConversation, ChatMessage, Database } from '../db/database';
+import type { ChatConversation, ChatMessage, Database } from '../db/database';
 import { CHAT_EFFORTS, DEFAULT_CHAT_EFFORT, DEFAULT_CHAT_MODEL, chatModels, isChatEffort } from '../chat/catalog';
 import { ChatError, streamReply, type ChatToolActivity, type QueryFn } from '../chat/claude';
 import { chatReplyPrompt, chatSystemPrompt } from '../chat/prompt';
 import { MCP_SERVER_VERSION } from '../mcp/http';
-import { createMcpServer } from '../mcp/tools';
+import { createMcpServer, type McpServerOptions } from '../mcp/tools';
 
 /**
  * The in-app "Ask Claude" chat's routes (top bar, left of the gear).
@@ -18,9 +18,10 @@ import { createMcpServer } from '../mcp/tools';
  * The chat's tools are the MCP endpoint's own server (`createMcpServer`),
  * built fresh per reply and handed to Claude Code IN-PROCESS - so they work
  * whether or not the external `/mcp` endpoint is switched on, need no token,
- * and cannot diverge from what an outside assistant gets. `show_in_app`
- * publishes to the same `onListCreated` the endpoint does, which is what puts
- * the "Your assistant sent…" toast and the Lists page in front of the owner.
+ * and cannot diverge from what an outside assistant gets. The list writes
+ * (`show_in_app`, `update_list`, `delete_list`) publish to the same list
+ * announcements the endpoint does, which is what puts the "Your assistant
+ * sent…" toast and the Lists page's live changes in front of the owner.
  *
  * Every write is a POST/DELETE, so the viewer's Origin guard covers it.
  */
@@ -41,8 +42,8 @@ export interface ChatRouteOptions {
   chat?: ChatWiring;
   /** Whether Claude Code can run right now: the `claude-cli` availability probe the settings form already trusts. */
   status: () => Promise<{ available: boolean; reason?: string }>;
-  /** A `show_in_app` list was stored. */
-  onListCreated: (list: AssistantList) => void;
+  /** What the list-writing tools (`show_in_app`, `update_list`, `delete_list`) announce to the open app. */
+  lists: McpServerOptions;
 }
 
 /**
@@ -168,7 +169,7 @@ export function installChatRoutes(app: FastifyInstance, db: Database, opts: Chat
           systemPrompt: chatSystemPrompt(db),
           model,
           effort,
-          mcpServer: createMcpServer(db, MCP_SERVER_VERSION, { onListCreated: opts.onListCreated }),
+          mcpServer: createMcpServer(db, MCP_SERVER_VERSION, opts.lists),
           signal: controller.signal,
           oauthToken: chat.oauthToken?.(),
           onText: (piece) => {

@@ -68,17 +68,18 @@ describe('assistant result lists in the viewer', () => {
     db.close();
   });
 
-  async function showInApp(args: Record<string, unknown>) {
+  async function callTool(name: string, args: Record<string, unknown>) {
     const client = new Client({ name: 'test', version: '0.0.0' });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(`${base}/mcp`), {
         requestInit: { headers: { Authorization: `Bearer ${token}` } },
       }),
     );
-    const result = await client.callTool({ name: 'show_in_app', arguments: args });
+    const result = await client.callTool({ name, arguments: args });
     await client.close();
     return JSON.parse((result.content as { text: string }[])[0]!.text);
   }
+  const showInApp = (args: Record<string, unknown>) => callTool('show_in_app', args);
 
   const id = (postId: string) => db.getBookmarkByPostId(postId)!.id;
 
@@ -287,6 +288,30 @@ describe('assistant result lists in the viewer', () => {
 
       await fetch(`${base}/api/assistant-lists/${listId}`, { method: 'DELETE' });
       expect((await stream.next()).event).toBe('changed');
+    } finally {
+      stream.close();
+    }
+  });
+
+  it('streams update_list as an updated list and delete_list as a change; a no-op update streams nothing', async () => {
+    const { listId } = await showInApp({ postIds: ['1'], title: 'Before' });
+    const stream = await openStream(`${base}${ASSISTANT_LIST_EVENTS_PATH}`);
+    try {
+      await callTool('update_list', { listId, title: 'After', addPostIds: ['2', '3'] });
+      const updated = await stream.next();
+      expect(updated.event).toBe('updated');
+      expect(JSON.parse(updated.data)).toMatchObject({ id: listId, title: 'After', count: 3 });
+
+      // Nothing changes (already named so, already in it): no event, so the next one is the delete's.
+      const noop = await callTool('update_list', { listId, title: 'After', addPostIds: ['2'] });
+      expect(noop.changed).toBe(false);
+
+      const deleted = await callTool('delete_list', { listId });
+      expect(deleted).toMatchObject({ deleted: true, title: 'After', postCount: 3 });
+      expect((await stream.next()).event).toBe('changed');
+      expect(db.getAssistantList(listId)).toBeUndefined();
+      // The list only: every post is still in the library.
+      expect(['1', '2', '3'].every((p) => db.getBookmarkByPostId(p))).toBe(true);
     } finally {
       stream.close();
     }

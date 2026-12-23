@@ -6707,7 +6707,8 @@ body.is-card-dragging .tree-node {
   font-size: var(--text-small);
   line-height: 1.3;
 }
-.chat-chip[data-kind="show"] {
+.chat-chip[data-kind="show"],
+.chat-chip[data-kind="update"] {
   border-color: var(--color-accent);
   background: var(--color-accent-soft);
   color: var(--color-text);

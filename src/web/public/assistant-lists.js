@@ -85,6 +85,11 @@
     return `Your assistant sent ${postCount(list.count)}: ${list.title}`;
   }
 
+  /** The toast that announces an assistant changed a list the owner is not looking at. */
+  function updateMessage(list) {
+    return `Your assistant updated a list (${postCount(list.count)}): ${list.title}`;
+  }
+
   /** The row's accessible name: title first, then what its count badges say. */
   function itemLabel(list, isNew) {
     const unread = unreadCount(list);
@@ -247,6 +252,7 @@
     infoDescription,
     itemLabel,
     arrivalMessage,
+    updateMessage,
     upsert,
     sorted,
     matches,

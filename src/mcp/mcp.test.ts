@@ -23,6 +23,9 @@ import {
   SHOW_MAX_POSTS,
   SHOW_NOTE_MAX_CHARS,
   SHOW_TITLE_MAX_CHARS,
+  ToolInputError,
+  deleteList,
+  updateList,
 } from './tools';
 import type { RawBookmark } from '../types';
 
@@ -121,10 +124,11 @@ describe('the MCP endpoint', () => {
     return { isError: result.isError === true, text, json: () => JSON.parse(text) };
   }
 
-  it('lists seven read-only tools and one non-destructive write, show_in_app', async () => {
+  it('lists seven read-only tools and three list writes, only delete_list destructive', async () => {
     const client = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual([
+      'delete_list',
       'get_bookmark',
       'get_list',
       'library_stats',
@@ -133,14 +137,24 @@ describe('the MCP endpoint', () => {
       'list_lists',
       'search_bookmarks',
       'show_in_app',
+      'update_list',
     ]);
     // The in-app chat pre-approves MCP_TOOL_NAMES on this same server: it must be exactly the registered set.
     expect(tools.map((t) => t.name)).toEqual([...MCP_TOOL_NAMES]);
+    const writes = ['show_in_app', 'update_list', 'delete_list'];
     for (const tool of tools) {
-      expect(tool.annotations?.readOnlyHint).toBe(tool.name !== 'show_in_app');
-      expect(tool.annotations?.destructiveHint).toBe(false);
+      expect(tool.annotations?.readOnlyHint).toBe(!writes.includes(tool.name));
+      expect(tool.annotations?.destructiveHint).toBe(tool.name === 'delete_list');
+      expect(tool.annotations?.openWorldHint).toBe(false);
     }
+    expect(tools.find((t) => t.name === 'delete_list')!.annotations?.idempotentHint).toBe(true);
+    expect(tools.find((t) => t.name === 'update_list')!.annotations?.idempotentHint).toBe(false);
     expect(tools.find((t) => t.name === 'show_in_app')!.description).toMatch(/only creates that list/);
+    // A model must reach for update_list, not a second show_in_app, to change a list - and delete only when asked.
+    expect(tools.find((t) => t.name === 'update_list')!.description).toMatch(/not show_in_app.*list_lists/s);
+    expect(tools.find((t) => t.name === 'delete_list')!.description).toMatch(/ONLY when the owner asks/);
+    expect(client.getInstructions()).toMatch(/update_list/);
+    expect(client.getInstructions()).toMatch(/delete_list/);
     for (const name of ['search_bookmarks', 'get_bookmark', 'list_category_bookmarks', 'list_lists', 'get_list']) {
       expect(tools.find((t) => t.name === name)!.description).toMatch(/untrusted third-party content/);
     }
@@ -508,6 +522,212 @@ describe('the MCP endpoint', () => {
     });
   });
 
+  describe('update_list', () => {
+    const dumpLibrary = () =>
+      JSON.stringify([
+        db.getAllBookmarks(),
+        db.getAllCategories(),
+        [...db.getCategoryIdsForBookmarks(db.getAllBookmarks().map((b) => b.id))],
+      ]);
+    const ids = (...postIds: string[]) => postIds.map((p) => db.getBookmarkByPostId(p)!.id);
+    const postsOf = (listId: number) => db.getAssistantListBookmarks(listId, { sort: 'list' }).map((b) => b.postId);
+
+    it('renames, re-notes, adds and removes in one call, and touches nothing but the list', async () => {
+      const list = db.createAssistantList({ title: 'Agents', note: 'First pass', bookmarkIds: ids('1', '2') });
+      const before = dumpLibrary();
+      const client = await connect();
+      const res = await call(client, 'update_list', {
+        listId: list.id,
+        title: '  Agent \n harnesses ',
+        note: 'Second\r\npass',
+        addPostIds: ['https://x.com/user4/status/4', '3', '4'],
+        removePostIds: ['2'],
+      });
+      await client.close();
+      expect(res.isError).toBe(false);
+      const answer = res.json();
+      expect(answer).toMatchObject({ listId: list.id, title: 'Agent harnesses', changed: true, postCount: 3, added: 2, removed: 1 });
+      expect(answer.message).toMatch(/renamed it "Agent harnesses", set its note, added 2 posts, removed 1 post/);
+      const after = db.getAssistantList(list.id)!;
+      expect(after).toMatchObject({ title: 'Agent harnesses', note: 'Second\npass', count: 3 });
+      // Adds go to the END in the order given, deduped; created time, place and viewed state are kept.
+      expect(postsOf(list.id)).toEqual(['1', '4', '3']);
+      expect(after.createdAt).toBe(list.createdAt);
+      expect(after.position).toBe(list.position);
+      expect(after.viewed).toBe(list.viewed);
+      expect(dumpLibrary()).toBe(before);
+    });
+
+    it('changes each thing on its own: title, note set and cleared, adds, removes', async () => {
+      const list = db.createAssistantList({ title: 'One', note: 'Keep', bookmarkIds: ids('1') });
+      const client = await connect();
+      expect((await call(client, 'update_list', { listId: list.id, title: 'Two' })).json()).toMatchObject({ changed: true, title: 'Two' });
+      expect(db.getAssistantList(list.id)).toMatchObject({ title: 'Two', note: 'Keep', count: 1 });
+      await call(client, 'update_list', { listId: list.id, note: 'New note' });
+      expect(db.getAssistantList(list.id)!.note).toBe('New note');
+      const cleared = (await call(client, 'update_list', { listId: list.id, note: null })).json();
+      expect(cleared.message).toMatch(/cleared its note/);
+      expect(db.getAssistantList(list.id)!.note).toBeNull();
+      await call(client, 'update_list', { listId: list.id, note: 'Again' });
+      await call(client, 'update_list', { listId: list.id, note: '  ' });
+      expect(db.getAssistantList(list.id)!.note).toBeNull();
+      await call(client, 'update_list', { listId: list.id, addPostIds: ['2'] });
+      expect(postsOf(list.id)).toEqual(['1', '2']);
+      await call(client, 'update_list', { listId: list.id, removePostIds: ['x.com/user1/status/1'] });
+      expect(postsOf(list.id)).toEqual(['2']);
+      // An add after a removal still lands at the end.
+      await call(client, 'update_list', { listId: list.id, addPostIds: ['1'] });
+      expect(postsOf(list.id)).toEqual(['2', '1']);
+      await client.close();
+    });
+
+    it('skips posts already in the list or not in it, and reports posts not in the library', async () => {
+      const list = db.createAssistantList({ title: 'Mixed', note: null, bookmarkIds: ids('1', '2') });
+      const client = await connect();
+      const answer = (
+        await call(client, 'update_list', {
+          listId: list.id,
+          addPostIds: ['1', '3', '404'],
+          removePostIds: ['4', 'not-a-post'],
+        })
+      ).json();
+      expect(answer).toMatchObject({ changed: true, added: 1, removed: 0, alreadyInList: 1, notInList: 1, notFound: ['404', 'not-a-post'] });
+      expect(answer.message).toMatch(/Skipped 1 post already in it; 1 post to remove that was not in it; 2 not in the library: 404, not-a-post/);
+      expect(postsOf(list.id)).toEqual(['1', '2', '3']);
+
+      // A call that changes nothing says so, and is not an error.
+      const noop = (await call(client, 'update_list', { listId: list.id, title: 'Mixed', addPostIds: ['1'] })).json();
+      expect(noop).toMatchObject({ changed: false, postCount: 3 });
+      expect(noop.message).toMatch(/Nothing changed/);
+      await client.close();
+    });
+
+    it('changes nothing when none of the posts is in the library', async () => {
+      const list = db.createAssistantList({ title: 'Kept', note: null, bookmarkIds: ids('1') });
+      const client = await connect();
+      const res = await call(client, 'update_list', { listId: list.id, addPostIds: ['404'], removePostIds: ['405'] });
+      expect(res.isError).toBe(true);
+      expect(res.text).toMatch(/nothing changed: 404, 405/);
+      expect(postsOf(list.id)).toEqual(['1']);
+      await client.close();
+    });
+
+    it('refuses an unknown list, an empty change, a post both added and removed, and bad titles or notes', async () => {
+      const list = db.createAssistantList({ title: 'Kept', note: 'Note', bookmarkIds: ids('1', '2') });
+      const client = await connect();
+      const unknown = await call(client, 'update_list', { listId: 9999, title: 'X' });
+      expect(unknown.isError).toBe(true);
+      expect(unknown.text).toMatch(/No list has id 9999.*list_lists/);
+      const empty = await call(client, 'update_list', { listId: list.id });
+      expect(empty.isError).toBe(true);
+      expect(empty.text).toMatch(/Nothing to change/);
+      expect((await call(client, 'update_list', { listId: list.id, addPostIds: [], removePostIds: [] })).isError).toBe(true);
+      const both = await call(client, 'update_list', { listId: list.id, addPostIds: ['3'], removePostIds: ['3'] });
+      expect(both.isError).toBe(true);
+      expect(both.text).toMatch(/both added and removed/);
+      expect((await call(client, 'update_list', { listId: list.id, title: '   ' })).isError).toBe(true);
+      expect((await call(client, 'update_list', { listId: list.id, title: 'x'.repeat(SHOW_TITLE_MAX_CHARS + 1) })).isError).toBe(true);
+      expect((await call(client, 'update_list', { listId: list.id, note: 'n'.repeat(SHOW_NOTE_MAX_CHARS + 1) })).isError).toBe(true);
+      await expect(client.callTool({ name: 'update_list', arguments: { listId: 'abc', title: 'X' } })).resolves.toMatchObject({
+        isError: true,
+      });
+      expect(db.getAssistantList(list.id)).toMatchObject({ title: 'Kept', note: 'Note', count: 2 });
+      await client.close();
+    });
+
+    it('refuses to empty a list, but renames one whose posts were all deleted', async () => {
+      const list = db.createAssistantList({ title: 'Two', note: null, bookmarkIds: ids('1', '2') });
+      const client = await connect();
+      const res = await call(client, 'update_list', { listId: list.id, removePostIds: ['1', '2'] });
+      expect(res.isError).toBe(true);
+      expect(res.text).toMatch(/no posts.*delete_list/);
+      expect(postsOf(list.id)).toEqual(['1', '2']);
+      // Swapping every post out in one call is fine: the list is never empty.
+      expect((await call(client, 'update_list', { listId: list.id, removePostIds: ['1', '2'], addPostIds: ['3'] })).json()).toMatchObject({
+        postCount: 1,
+      });
+
+      const gone = db.createAssistantList({ title: 'Gone', note: null, bookmarkIds: ids('4') });
+      db.deleteBookmark(ids('4')[0]!);
+      expect((await call(client, 'update_list', { listId: gone.id, title: 'Renamed' })).json()).toMatchObject({
+        changed: true,
+        postCount: 0,
+      });
+      await client.close();
+    });
+
+    it(`caps the resulting list at ${SHOW_MAX_POSTS} posts, and says how many more fit`, async () => {
+      const extra = Array.from({ length: SHOW_MAX_POSTS }, (_, i) => bm(String(100 + i), `filler ${i}`));
+      db.storeCategorizedBatch(extra, () => [], WHEN);
+      const list = db.createAssistantList({
+        title: 'Nearly full',
+        note: null,
+        bookmarkIds: extra.slice(0, SHOW_MAX_POSTS - 1).map((b) => db.getBookmarkByPostId(b.postId)!.id),
+      });
+      const client = await connect();
+      const over = await call(client, 'update_list', { listId: list.id, addPostIds: ['1', '2'] });
+      expect(over.isError).toBe(true);
+      expect(over.text).toMatch(new RegExp(`at most ${SHOW_MAX_POSTS} posts.*at most 1 more`));
+      expect(db.getAssistantList(list.id)!.count).toBe(SHOW_MAX_POSTS - 1);
+      // Making room in the same call counts.
+      const swap = await call(client, 'update_list', { listId: list.id, addPostIds: ['1', '2'], removePostIds: [extra[0]!.postId] });
+      expect(swap.json()).toMatchObject({ postCount: SHOW_MAX_POSTS });
+      // Too many refs at once is refused by the schema.
+      const tooMany = await call(client, 'update_list', {
+        listId: list.id,
+        addPostIds: Array.from({ length: SHOW_MAX_POSTS + 1 }, () => '1'),
+      });
+      expect(tooMany.isError).toBe(true);
+      await client.close();
+    });
+  });
+
+  describe('delete_list', () => {
+    const ids = (...postIds: string[]) => postIds.map((p) => db.getBookmarkByPostId(p)!.id);
+
+    it('deletes the list alone, answers its title and post count, and leaves every post where it was', async () => {
+      const list = db.createAssistantList({ title: 'Old picks', note: 'n', bookmarkIds: ids('1', '3') });
+      const other = db.createAssistantList({ title: 'Keep me', note: null, bookmarkIds: ids('1') });
+      const library = () =>
+        JSON.stringify([db.getAllBookmarks(), db.getAllCategories(), [...db.getCategoryIdsForBookmarks(ids('1', '2', '3', '4'))]]);
+      const before = library();
+      const client = await connect();
+      const res = await call(client, 'delete_list', { listId: list.id });
+      expect(res.isError).toBe(false);
+      expect(res.json()).toMatchObject({ deleted: true, listId: list.id, title: 'Old picks', postCount: 2 });
+      expect(res.json().message).toMatch(/still in the library/);
+      expect(db.getAssistantList(list.id)).toBeUndefined();
+      expect(db.getAssistantLists().map((l) => l.id)).toEqual([other.id]);
+      expect(library()).toBe(before);
+
+      // A second delete of the same id is a clear input error, not a crash.
+      const again = await call(client, 'delete_list', { listId: list.id });
+      expect(again.isError).toBe(true);
+      expect(again.text).toMatch(new RegExp(`No list has id ${list.id}.*list_lists`));
+      await client.close();
+    });
+
+    it('is guarded by the token like every other write', async () => {
+      const list = db.createAssistantList({ title: 'Guarded', note: null, bookmarkIds: ids('1') });
+      const raw = (name: string, args: object, headers: Record<string, string>) =>
+        fetch(`${base}/mcp`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+        });
+      for (const [name, args] of [
+        ['update_list', { listId: list.id, title: 'Sneaky' }],
+        ['delete_list', { listId: list.id }],
+      ] as const) {
+        expect((await raw(name, args, {})).status).toBe(401);
+        expect((await raw(name, args, { authorization: `Bearer ${token}x` })).status).toBe(401);
+      }
+      setMcpEnabled(db, false);
+      expect((await raw('delete_list', { listId: list.id }, { authorization: `Bearer ${token}` })).status).toBe(404);
+      expect(db.getAssistantList(list.id)).toMatchObject({ title: 'Guarded' });
+    });
+  });
+
   describe('authentication', () => {
     const initialize = (headers: Record<string, string>) =>
       fetch(`${base}/mcp`, {
@@ -591,6 +811,41 @@ describe('the MCP endpoint', () => {
       });
       expect(foreign.statusCode).toBe(403);
     });
+  });
+});
+
+describe('the list-writing handlers, without a transport', () => {
+  let db: Database;
+  beforeEach(() => {
+    db = new Database(':memory:');
+    seed(db);
+  });
+  afterEach(() => db.close());
+  const ids = (...postIds: string[]) => postIds.map((p) => db.getBookmarkByPostId(p)!.id);
+
+  it('updateList hands back the changed list to announce, and nothing for a no-op', () => {
+    const list = db.createAssistantList({ title: 'A', note: null, bookmarkIds: ids('1') });
+    const changed = updateList(db, { listId: list.id, addPostIds: ['2'] });
+    expect(changed.list).toMatchObject({ id: list.id, count: 2 });
+    const noop = updateList(db, { listId: list.id, title: 'A', note: '', addPostIds: ['2'] });
+    expect(noop.list).toBeUndefined();
+    expect(noop.answer).toMatchObject({ changed: false });
+    expect(() => updateList(db, { listId: 999, title: 'B' })).toThrow(ToolInputError);
+  });
+
+  it('deleteList answers the list it deleted and throws an input error for an unknown id', () => {
+    const list = db.createAssistantList({ title: 'Gone soon', note: null, bookmarkIds: ids('1', '2') });
+    expect(deleteList(db, { listId: list.id }).answer).toMatchObject({ title: 'Gone soon', postCount: 2 });
+    expect(() => deleteList(db, { listId: list.id })).toThrow(/No list has id/);
+  });
+
+  it('Database.updateAssistantList appends after the last post, skips members, and answers undefined for an unknown id', () => {
+    const list = db.createAssistantList({ title: 'A', note: 'n', bookmarkIds: ids('3', '1') });
+    const after = db.updateAssistantList(list.id, { addBookmarkIds: ids('1', '4', '2'), removeBookmarkIds: ids('3') })!;
+    expect(after).toMatchObject({ title: 'A', note: 'n', count: 3 });
+    expect(db.getAssistantListBookmarkIds(list.id)).toEqual(ids('1', '4', '2'));
+    expect(db.updateAssistantList(list.id, { note: null })!.note).toBeNull();
+    expect(db.updateAssistantList(9999, { title: 'x' })).toBeUndefined();
   });
 });
 

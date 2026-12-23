@@ -91,7 +91,7 @@ export interface ChatToolActivity {
   tool: McpToolName;
   label: string;
   status: 'done' | 'failed';
-  /** The list `show_in_app` created, so the chip can open it. */
+  /** The list `show_in_app` created or `update_list` changed, so the chip can open it. */
   listId?: number;
 }
 
@@ -132,6 +132,10 @@ export function toolStep(name: string): string {
       return 'Reading your lists…';
     case 'show_in_app':
       return 'Showing posts in the app…';
+    case 'update_list':
+      return 'Updating a list…';
+    case 'delete_list':
+      return 'Deleting a list…';
     default:
       return 'Working…';
   }
@@ -166,8 +170,30 @@ function toolLabel(tool: McpToolName, input: Record<string, unknown>): string {
       const title = typeof input.title === 'string' && input.title.trim() ? ` as ${quoted(input.title)}` : '';
       return `Showing ${n} post${n === 1 ? '' : 's'} in the app${title}`;
     }
+    case 'update_list':
+      return updateLabel(input);
+    case 'delete_list':
+      return 'Deleted a list';
   }
 }
+
+const count = (n: number) => `${n} post${n === 1 ? '' : 's'}`;
+
+/** "Updated a list: renamed it "X", added 2 posts" - from what Claude asked for. */
+function updateLabel(input: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (typeof input.title === 'string' && input.title.trim()) parts.push(`renamed it ${quoted(input.title)}`);
+  if (input.note === null || input.note === '') parts.push('cleared its note');
+  else if (typeof input.note === 'string') parts.push('changed its note');
+  const added = Array.isArray(input.addPostIds) ? input.addPostIds.length : 0;
+  const removed = Array.isArray(input.removePostIds) ? input.removePostIds.length : 0;
+  if (added > 0) parts.push(`added ${count(added)}`);
+  if (removed > 0) parts.push(`removed ${count(removed)}`);
+  return parts.length > 0 ? `Updated a list: ${parts.join(', ')}` : 'Updated a list';
+}
+
+/** The tools whose chip can open the list they wrote: the answer names it as `listId`. */
+const LIST_OPENING_TOOLS: readonly McpToolName[] = ['show_in_app', 'update_list'];
 
 function toolOf(name: string): McpToolName | null {
   if (!name.startsWith(TOOL_PREFIX)) return null;
@@ -183,7 +209,7 @@ function resultText(content: unknown): string {
     .join('');
 }
 
-/** `show_in_app`'s answer names the list it made (`listId`); anything unreadable is no list. */
+/** `show_in_app`'s and `update_list`'s answers name the list they wrote (`listId`); anything unreadable is no list. */
 function madeListId(content: unknown): number | undefined {
   try {
     const id = (JSON.parse(resultText(content)) as { listId?: unknown }).listId;
@@ -294,7 +320,7 @@ async function runReply(run: QueryFn, request: ReplyRequest, options: Options, s
           if (!call) continue;
           calls.delete(block.tool_use_id);
           const failed = block.is_error === true;
-          const listId = !failed && call.tool === 'show_in_app' ? madeListId(block.content) : undefined;
+          const listId = !failed && LIST_OPENING_TOOLS.includes(call.tool) ? madeListId(block.content) : undefined;
           request.onTool?.({ ...call, status: failed ? 'failed' : 'done', ...(listId !== undefined ? { listId } : {}) });
         }
         // A tool answered: Claude reads it before writing or calling the next one.

@@ -226,6 +226,12 @@ async function boot(opts: Opts = {}) {
     dropList: (id: number) => {
       lists = lists.filter((l) => l.id !== id);
     },
+    /** update_list: the server's copy changes in place (same id, place and viewed state). */
+    changeList: (id: number, patch: { title?: string; ids?: number[] }) => {
+      const found = lists.find((l) => l.id === id)!;
+      Object.assign(found, patch);
+      return summary(found);
+    },
     /** Another tab opened a list: the server's copy is viewed now. */
     viewElsewhere: (id: number) => {
       lists.find((l) => l.id === id)!.viewed = true;
@@ -529,6 +535,45 @@ describe("Lists (MCP show_in_app lists)", () => {
     expect(calls.some((c) => c.url === "/api/assistant-lists/1?sort=recent&dir=desc")).toBe(true);
     expect((doc.querySelector('.sort-opt-input[value="recent"]') as HTMLInputElement).checked).toBe(true);
     expect(visibleIds(doc)).toEqual(["3", "2", "1"]);
+  });
+
+  it("re-reads the open list in place when an assistant updates it, with no toast", async () => {
+    const { doc, stream, changeList, calls } = await boot({ lists: [list(10, "Draft", [1])] });
+    (doc.querySelector(".assistant-list-item") as HTMLElement).click();
+    await tick();
+    expect(visibleIds(doc)).toEqual(["1"]);
+    const reads = calls.filter((c) => c.url.startsWith("/api/assistant-lists/10?")).length;
+
+    stream().emit("updated", changeList(10, { title: "Final", ids: [1, 3] }));
+    await tick();
+    expect(calls.filter((c) => c.url.startsWith("/api/assistant-lists/10?")).length).toBe(reads + 1);
+    expect(rows(doc)).toEqual(["Final"]);
+    expect(doc.getElementById("content-title")!.textContent).toBe("List: Final");
+    expect(visibleIds(doc)).toEqual(["3", "1"]);
+    expect(doc.querySelector(".toast")).toBeNull();
+  });
+
+  it("updates a list's row when it is not open, keeps its viewed state, and offers to open it", async () => {
+    const { doc, stream, changeList } = await boot({
+      lists: [list(11, "Seen", [1], null, true), list(12, "Unseen", [2])],
+      page: "lists",
+      sidebarOpen: true,
+    });
+    (doc.querySelector(".tree-node") as HTMLElement).click();
+    await tick();
+    expect(unviewed(doc)).toBe("1");
+
+    stream().emit("updated", changeList(11, { title: "Seen, renamed", ids: [1, 2] }));
+    await tick();
+    expect(rows(doc)).toEqual(["Seen, renamed", "Unseen"]);
+    // An update never brings back the "new" mark: still only the one never opened.
+    expect(unviewed(doc)).toBe("1");
+    expect(doc.getElementById("content-title")!.textContent).toBe("Cat");
+    expect(doc.querySelector(".toast")!.textContent).toContain("Your assistant updated a list (2 posts): Seen, renamed");
+    toastAction(doc, "Open")!.click();
+    await tick();
+    expect(doc.getElementById("content-title")!.textContent).toBe("List: Seen, renamed");
+    expect(visibleIds(doc)).toEqual(["2", "1"]);
   });
 
   it("leaves a list deleted in another tab when the stream says the index changed", async () => {

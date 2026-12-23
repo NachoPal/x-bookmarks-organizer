@@ -9,14 +9,16 @@ import { runSearch, SearchQueryError } from '../search/engine';
 import type { CategoryTreeNode, StoredBookmark } from '../types';
 
 /**
- * The MCP server's tools: reads, plus exactly ONE write.
+ * The MCP server's tools: reads, plus three writes that touch ONLY the
+ * assistant result lists.
  *
  * Every handler here is a read of the library tables through `Database`
- * (`list_lists` and `get_list` read the assistant lists),
- * except `show_in_app`, whose only write is creating an assistant result list
- * (`assistant_lists`): a named view of posts the owner can open in the app.
- * It never files, moves, re-categorizes or deletes anything, and no other
- * handler writes at all. None reads `run_state` beyond the last-synced time the
+ * (`list_lists` and `get_list` read the assistant lists), except the list
+ * writes: `show_in_app` creates an assistant result list (`assistant_lists`),
+ * a named view of posts the owner can open in the app; `update_list` renames
+ * one, sets or clears its note, or adds and removes posts in it; `delete_list`
+ * deletes one. None of them ever files, moves, re-categorizes or deletes a
+ * post, and no other handler writes at all. None reads `run_state` beyond the last-synced time the
  * app already shows. Settings, the X refresh token, API keys and the MCP
  * token itself are never reachable from a tool: there is no handler that
  * could return them, and `mcp.test.ts` asserts they never appear in any
@@ -39,8 +41,10 @@ export const SERVER_INSTRUCTIONS =
   'use get_bookmark for the full post, its linked article, the text in its images and saved summary; list_categories and ' +
   'list_category_bookmarks browse the category tree; list_lists and get_list read the named lists in the app. ' +
   'Cite posts by their url. ' +
-  'When the owner wants to look at posts you found, show_in_app opens them in their bookmarks app as a named ' +
-  'list - the only tool that writes, and it only creates that list. ' +
+  'When the owner wants to look at posts you found, show_in_app opens them in their bookmarks app as a new named ' +
+  'list; when they ask to change an existing list (rename it, change its note, add or remove posts) use update_list ' +
+  'instead, and delete_list only when they ask to delete one (ids from list_lists, its posts from get_list). ' +
+  'These three are the only tools that write, and they only write lists - never a post or a category. ' +
   UNTRUSTED;
 
 export const SEARCH_DEFAULT_LIMIT = 10;
@@ -80,6 +84,8 @@ export const MCP_TOOL_NAMES = [
   'list_lists',
   'get_list',
   'show_in_app',
+  'update_list',
+  'delete_list',
 ] as const;
 export type McpToolName = (typeof MCP_TOOL_NAMES)[number];
 
@@ -374,40 +380,39 @@ function oneLine(raw: string): string {
   return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-/**
- * `show_in_app`: store the posts as a named result list the owner opens in
- * the app. The ONLY write any tool performs, and all it writes is the list -
- * a view, never a filing. Posts are validated against the library first; the
- * ones that are not in it are reported, not guessed at, and a list with none
- * found is not created at all.
- */
-export function showInApp(db: Database, args: ShowInAppArgs): { answer: object; list: AssistantList } {
-  const title = oneLine(args.title);
+/** A list title: one line, non-empty, at most {@link SHOW_TITLE_MAX_CHARS}. */
+function cleanTitle(raw: string): string {
+  const title = oneLine(raw);
   if (!title) throw new ToolInputError('title must not be empty.');
   if (title.length > SHOW_TITLE_MAX_CHARS) {
     throw new ToolInputError(`title must be at most ${SHOW_TITLE_MAX_CHARS} characters.`);
   }
-  // A note may keep its line breaks; every other control character goes.
-  const note =
-    args.note === undefined
-      ? ''
-      : args.note
-          .replace(/\r\n?/g, '\n')
-          .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
+  return title;
+}
+
+/** A list note: line breaks kept, every other control character gone, at most {@link SHOW_NOTE_MAX_CHARS}. */
+function cleanNote(raw: string): string {
+  const note = raw
+    .replace(/\r\n?/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   if (note.length > SHOW_NOTE_MAX_CHARS) {
     throw new ToolInputError(`note must be at most ${SHOW_NOTE_MAX_CHARS} characters.`);
   }
-  if (args.postIds.length === 0) throw new ToolInputError('postIds must name at least one post.');
-  if (args.postIds.length > SHOW_MAX_POSTS) {
-    throw new ToolInputError(`postIds holds at most ${SHOW_MAX_POSTS} posts per list.`);
-  }
+  return note;
+}
 
+/**
+ * Post refs (ids or post URLs) resolved against the library: the bookmark ids
+ * found, deduped to the first mention and in the order given, and the refs that
+ * are not in it - reported, never guessed at.
+ */
+function resolvePostRefs(db: Database, refs: readonly string[]): { bookmarkIds: number[]; notFound: string[] } {
   const bookmarkIds: number[] = [];
   const seen = new Set<number>();
   const notFound: string[] = [];
-  for (const ref of args.postIds) {
+  for (const ref of refs) {
     let postId: string;
     try {
       postId = parsePostRef(ref);
@@ -422,6 +427,28 @@ export function showInApp(db: Database, args: ShowInAppArgs): { answer: object; 
       bookmarkIds.push(bookmark.id);
     }
   }
+  return { bookmarkIds, notFound };
+}
+
+function postCount(n: number): string {
+  return `${n} post${n === 1 ? '' : 's'}`;
+}
+
+/**
+ * `show_in_app`: store the posts as a named result list the owner opens in
+ * the app. All it writes is the list - a view, never a filing. Posts are
+ * validated against the library first; the ones that are not in it are
+ * reported, not guessed at, and a list with none found is not created at all.
+ */
+export function showInApp(db: Database, args: ShowInAppArgs): { answer: object; list: AssistantList } {
+  const title = cleanTitle(args.title);
+  const note = args.note === undefined ? '' : cleanNote(args.note);
+  if (args.postIds.length === 0) throw new ToolInputError('postIds must name at least one post.');
+  if (args.postIds.length > SHOW_MAX_POSTS) {
+    throw new ToolInputError(`postIds holds at most ${SHOW_MAX_POSTS} posts per list.`);
+  }
+
+  const { bookmarkIds, notFound } = resolvePostRefs(db, args.postIds);
   if (bookmarkIds.length === 0) {
     throw new ToolInputError(
       `None of these posts is in the library, so no list was created: ${notFound.join(', ')}. ` +
@@ -436,7 +463,6 @@ export function showInApp(db: Database, args: ShowInAppArgs): { answer: object; 
   }
 
   const list = db.createAssistantList({ title, note: note || null, bookmarkIds });
-  const posts = `${list.count} post${list.count === 1 ? '' : 's'}`;
   return {
     list,
     answer: {
@@ -445,10 +471,145 @@ export function showInApp(db: Database, args: ShowInAppArgs): { answer: object; 
       shown: list.count,
       ...(notFound.length > 0 ? { notFound } : {}),
       message:
-        `Sent ${posts} to the app as "${list.title}"; the owner sees it under "Lists" in the sidebar.` +
+        `Sent ${postCount(list.count)} to the app as "${list.title}"; the owner sees it under "Lists" in the sidebar.` +
         (notFound.length > 0
           ? ` Left out ${notFound.length} not in the library: ${notFound.join(', ')}.`
           : ''),
+    },
+  };
+}
+
+export interface UpdateListArgs {
+  listId: number;
+  title?: string;
+  /** A new note; `null` or an empty string clears it. */
+  note?: string | null;
+  addPostIds?: string[];
+  removePostIds?: string[];
+}
+
+/**
+ * `update_list`: change an existing list - rename it, set or clear its note,
+ * add posts to its end, take posts out - in one call. Like `show_in_app` it
+ * writes only the list: the posts themselves are never filed, moved or
+ * deleted. Validation is `show_in_app`'s (one-line title, note sanitizing,
+ * caps, refs resolved against the library with the rest reported as
+ * `notFound`), and the resulting list must still hold between one and
+ * {@link SHOW_MAX_POSTS} posts. `list` is undefined when nothing changed, so
+ * the caller announces only a real change.
+ */
+export function updateList(db: Database, args: UpdateListArgs): { answer: object; list?: AssistantList } {
+  const current = db.getAssistantList(args.listId);
+  if (!current) throw new ToolInputError(`No list has id ${args.listId}. Call list_lists for the ids.`);
+  const adds = args.addPostIds ?? [];
+  const removes = args.removePostIds ?? [];
+  if (args.title === undefined && args.note === undefined && adds.length === 0 && removes.length === 0) {
+    throw new ToolInputError('Nothing to change: pass a title, a note (null to clear it), addPostIds or removePostIds.');
+  }
+  if (adds.length > SHOW_MAX_POSTS || removes.length > SHOW_MAX_POSTS) {
+    throw new ToolInputError(`addPostIds and removePostIds each hold at most ${SHOW_MAX_POSTS} posts.`);
+  }
+  const title = args.title === undefined ? undefined : cleanTitle(args.title);
+  const note = args.note === undefined ? undefined : args.note === null ? null : cleanNote(args.note) || null;
+
+  const added = resolvePostRefs(db, adds);
+  const removed = resolvePostRefs(db, removes);
+  const notFound = [...added.notFound, ...removed.notFound];
+  const removing = new Set(removed.bookmarkIds);
+  if (added.bookmarkIds.some((id) => removing.has(id))) {
+    throw new ToolInputError('A post cannot be both added and removed in the same call.');
+  }
+
+  const members = db.getAssistantListBookmarkIds(current.id);
+  const inList = new Set(members);
+  const toAdd = added.bookmarkIds.filter((id) => !inList.has(id));
+  const alreadyInList = added.bookmarkIds.length - toAdd.length;
+  const toRemove = removed.bookmarkIds.filter((id) => inList.has(id));
+  const notInList = removed.bookmarkIds.length - toRemove.length;
+
+  const resulting = members.length - toRemove.length + toAdd.length;
+  // Only a removal can empty a list; renaming one whose posts were all deleted is fine.
+  if (resulting === 0 && toRemove.length > 0) {
+    throw new ToolInputError(
+      `That would leave "${current.title}" with no posts, so nothing changed. ` +
+        'A list holds at least one post; ask the owner whether to delete the list instead (delete_list).',
+    );
+  }
+  if (resulting > SHOW_MAX_POSTS) {
+    throw new ToolInputError(
+      `A list holds at most ${SHOW_MAX_POSTS} posts; "${current.title}" has ${members.length}, so at most ` +
+        `${Math.max(0, SHOW_MAX_POSTS - members.length + toRemove.length)} more can be added in this call. Nothing changed.`,
+    );
+  }
+
+  const renamed = title !== undefined && title !== current.title;
+  const noteChanged = note !== undefined && note !== current.note;
+  const changed = renamed || noteChanged || toAdd.length > 0 || toRemove.length > 0;
+  if (!changed && notFound.length > 0 && notFound.length === adds.length + removes.length) {
+    throw new ToolInputError(
+      `None of these posts is in the library, so nothing changed: ${notFound.join(', ')}. ` +
+        'Use post ids or urls from search_bookmarks or get_list.',
+    );
+  }
+
+  const list = changed
+    ? db.updateAssistantList(current.id, {
+        ...(renamed ? { title } : {}),
+        ...(noteChanged ? { note } : {}),
+        addBookmarkIds: toAdd,
+        removeBookmarkIds: toRemove,
+      })!
+    : current;
+
+  const did: string[] = [];
+  if (renamed) did.push(`renamed it "${list.title}"`);
+  if (noteChanged) did.push(list.note ? 'set its note' : 'cleared its note');
+  if (toAdd.length > 0) did.push(`added ${postCount(toAdd.length)}`);
+  if (toRemove.length > 0) did.push(`removed ${postCount(toRemove.length)}`);
+  const skipped: string[] = [];
+  if (alreadyInList > 0) skipped.push(`${postCount(alreadyInList)} already in it`);
+  if (notInList > 0) skipped.push(`${postCount(notInList)} to remove that ${notInList === 1 ? 'was' : 'were'} not in it`);
+  if (notFound.length > 0) skipped.push(`${notFound.length} not in the library: ${notFound.join(', ')}`);
+  return {
+    ...(changed ? { list } : {}),
+    answer: {
+      listId: list.id,
+      title: list.title,
+      changed,
+      postCount: list.count,
+      added: toAdd.length,
+      removed: toRemove.length,
+      ...(alreadyInList > 0 ? { alreadyInList } : {}),
+      ...(notInList > 0 ? { notInList } : {}),
+      ...(notFound.length > 0 ? { notFound } : {}),
+      message:
+        (changed
+          ? `Updated "${list.title}" in the app: ${did.join(', ')}; it now holds ${postCount(list.count)}.`
+          : `Nothing changed in "${list.title}"; it holds ${postCount(list.count)}.`) +
+        (skipped.length > 0 ? ` Skipped ${skipped.join('; ')}.` : ''),
+    },
+  };
+}
+
+/**
+ * `delete_list`: delete one list - the list only, never a post in it - through
+ * the same `Database.deleteAssistantList` the Lists page's bin uses.
+ */
+export function deleteList(db: Database, args: { listId: number }): { answer: object; list: AssistantList } {
+  const list = db.getAssistantList(args.listId);
+  if (!list || !db.deleteAssistantList(list.id)) {
+    throw new ToolInputError(`No list has id ${args.listId}. Call list_lists for the ids.`);
+  }
+  return {
+    list,
+    answer: {
+      deleted: true,
+      listId: list.id,
+      title: list.title,
+      postCount: list.count,
+      message:
+        `Deleted the list "${list.title}" (${postCount(list.count)}) from the app. ` +
+        'Its posts are still in the library and in their categories.',
     },
   };
 }
@@ -510,6 +671,10 @@ const category = z.string().describe('Category id or path, e.g. "AI > Agents" (s
 export interface McpServerOptions {
   /** Called once a `show_in_app` list is stored, so the open app can surface it right away. */
   onListCreated?: (list: AssistantList) => void;
+  /** Called once `update_list` really changed a list (never for a no-op), so the open app can re-read it. */
+  onListUpdated?: (list: AssistantList) => void;
+  /** Called once `delete_list` deleted a list, so the open app drops it (and leaves it if it was open). */
+  onListDeleted?: (list: AssistantList) => void;
 }
 
 /** A fresh MCP server over `db` with the tools registered. One per request (stateless). */
@@ -655,6 +820,83 @@ export function createMcpServer(db: Database, version: string, opts: McpServerOp
       answer(() => {
         const { answer: result, list } = showInApp(db, args);
         opts.onListCreated?.(list);
+        return result;
+      }),
+  );
+
+  server.registerTool(
+    'update_list',
+    {
+      title: 'Update list',
+      description:
+        "Change an existing list in the owner's app, by its id: rename it, set or clear its note, add posts (to its " +
+        'end, in the order given; ones already in it are skipped) and remove posts - any combination in one call. ' +
+        'Use this, not show_in_app, when the owner asks to change, add to or remove from a list they already have; ' +
+        'list_lists gives the ids and get_list the posts in one. It only changes that list: it never files, moves, ' +
+        're-categorizes or deletes a post. Posts not in the library are reported and left out; a list keeps between ' +
+        `1 and ${SHOW_MAX_POSTS} posts.`,
+      inputSchema: {
+        listId: z.number().int().min(1).describe('The list id from list_lists.'),
+        title: z
+          .string()
+          .max(SHOW_TITLE_MAX_CHARS)
+          .optional()
+          .describe(`A new name for the list (max ${SHOW_TITLE_MAX_CHARS} chars).`),
+        note: z
+          .string()
+          .max(SHOW_NOTE_MAX_CHARS)
+          .nullable()
+          .optional()
+          .describe(`A new note (max ${SHOW_NOTE_MAX_CHARS} chars); null or "" clears it.`),
+        addPostIds: z
+          .array(z.string().max(300))
+          .max(SHOW_MAX_POSTS)
+          .optional()
+          .describe('Post ids or post URLs to add to the end of the list.'),
+        removePostIds: z
+          .array(z.string().max(300))
+          .max(SHOW_MAX_POSTS)
+          .optional()
+          .describe('Post ids or post URLs to take out of the list (the posts stay in the library).'),
+      },
+      annotations: {
+        title: 'Update list',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      answer(() => {
+        const { answer: result, list } = updateList(db, args);
+        if (list) opts.onListUpdated?.(list);
+        return result;
+      }),
+  );
+
+  server.registerTool(
+    'delete_list',
+    {
+      title: 'Delete list',
+      description:
+        "Delete one list from the owner's app, by its id (from list_lists). Call it ONLY when the owner asks to " +
+        'delete that list - never to tidy up or to replace a list you are changing (use update_list). It deletes the ' +
+        'list alone: every post in it stays in the library and in its categories. Answers the title and post count ' +
+        'of the list it deleted.',
+      inputSchema: { listId: z.number().int().min(1).describe('The list id from list_lists.') },
+      annotations: {
+        title: 'Delete list',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      answer(() => {
+        const { answer: result, list } = deleteList(db, args);
+        opts.onListDeleted?.(list);
         return result;
       }),
   );
